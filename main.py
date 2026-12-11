@@ -1,4 +1,4 @@
-"""NBA Pinnacle odds-movement tracker  v2.7 (out-of-sample follow-vs-fade test in /calibration; v2.6: /diagnostics/line_bias; v2.5: /diagnostics/spread_audit; v2.4: away spread price stored for EV tool; v2.3: /analysis/momentum: all-games analysis; results for every game; v2.2: CLV standard error and t-stat in /calibration; v2.1: no tracebacks in logs; open-line hunt window, /diagnostics/open, per-kind caps)
+"""NBA Pinnacle odds-movement tracker  v2.8 (guaranteed budget floors per poll kind, open hunt off by default; v2.7: out-of-sample follow-vs-fade test in /calibration; v2.6: /diagnostics/line_bias; v2.5: /diagnostics/spread_audit; v2.4: away spread price stored for EV tool; v2.3: /analysis/momentum: all-games analysis; results for every game; v2.2: CLV standard error and t-stat in /calibration; v2.1: no tracebacks in logs; open-line hunt window, /diagnostics/open, per-kind caps)
 FastAPI + MongoDB Atlas + The Odds API (Pinnacle only).
 Built-in lessons from the MLB tracker:
   - picks lock `line_at_pick` once and settle against it (settle_version=1 = honest data)
@@ -34,7 +34,7 @@ LOCK_DEADLINE_UTC = os.getenv("LOCK_DEADLINE_UTC", "14:15")   # 22:15 Taiwan: le
 LOCK_LEAD_MIN = int(os.getenv("LOCK_LEAD_MIN", "60"))         # decision window = deadline-60min .. deadline
 DECISION_POLL_MIN = int(os.getenv("DECISION_POLL_MIN", "15"))      # 15 fits a 500-credit plan; use 10 on a bigger plan
 OPEN_HUNT_START_UTC = os.getenv("OPEN_HUNT_START_UTC", "05:30")   # 13:30 Taiwan: when the next slate's lines are expected to appear
-OPEN_HUNT_MIN = int(os.getenv("OPEN_HUNT_MIN", "150"))           # hunt for 2.5h ...
+OPEN_HUNT_MIN = int(os.getenv("OPEN_HUNT_MIN", "0"))           # hunt for 2.5h ...
 OPEN_POLL_MIN = int(os.getenv("OPEN_POLL_MIN", "30"))            # ... polling every 30 min until the lines show up
 BASELINE_POLL_MIN = int(os.getenv("BASELINE_POLL_MIN", "240"))   # morning polls that record tonight's opening lines
 CLOSE_LEAD_MIN, CLOSE_POLL_MIN = 25, 20                       # closing-line snapshots (for CLV) just before tip-off
@@ -119,10 +119,19 @@ def _window_str():
 SHARE = {"decision": 0.50, "open": 0.15, "baseline": 0.20, "close": 0.15}   # split of the daily allowance; kinds never starve each other
 
 
+FLOOR_SHARE = {"decision": 0.60, "close": 0.20, "baseline": 0.15}   # guaranteed daily minimum, as a share of MONTHLY_BUDGET/30
+
+
+def kind_cap(kind):
+    env = float(os.getenv("CAP_" + kind.upper(), "0") or 0)
+    floor = MONTHLY_BUDGET / 30 * FLOOR_SHARE.get(kind, 0)
+    return env or max(daily_allowance() * 1.3 * SHARE.get(kind, 0.1), floor)
+
+
 def can_spend(kind):
     key = f"{day_key()}_{kind}"
-    cap = float(os.getenv("CAP_" + kind.upper(), "0") or 0) or daily_allowance() * 1.3 * SHARE.get(kind, 0.1)   # CAP_OPEN=12 etc. overrides
-    ok = meta_get(key, 0) + POLL_COST <= cap and meta_get("remaining", MONTHLY_BUDGET) - POLL_COST > SETTLE_RESERVE
+    reserve = 10 if kind == "decision" else SETTLE_RESERVE        # the decision window may dig deeper into the reserve
+    ok = meta_get(key, 0) + POLL_COST <= kind_cap(kind) and meta_get("remaining", MONTHLY_BUDGET) - POLL_COST > reserve
     return ok, key
 
 
@@ -396,7 +405,7 @@ def _start():
 # ---------- routes ----------
 @app.api_route("/", methods=["GET", "HEAD"])
 def root():
-    return {"ok": True, "service": "nba-pinnacle-tracker", "version": "2.7", "settle_version": SETTLE_VERSION}
+    return {"ok": True, "service": "nba-pinnacle-tracker", "version": "2.8", "settle_version": SETTLE_VERSION}
 
 
 @app.get("/games")
@@ -709,7 +718,7 @@ def diag_locks(days: int = 14):
 @app.get("/budget")
 def budget():
     key = day_key()
-    return {"decision_window_utc": _window_str(), "decision_poll_min": DECISION_POLL_MIN, "game_day": key, "days_to_reset": round(days_to_reset(), 2), "remaining": meta_get("remaining", MONTHLY_BUDGET), "spent_today": sum(meta_get(f"{key}_{k}", 0) for k in ("decision", "open", "baseline", "close", "manual")),
+    return {"decision_window_utc": _window_str(), "decision_poll_min": DECISION_POLL_MIN, "game_day": key, "days_to_reset": round(days_to_reset(), 2), "remaining": meta_get("remaining", MONTHLY_BUDGET), "spent_today": sum(meta_get(f"{key}_{k}", 0) for k in ("decision", "open", "baseline", "close", "manual")), "per_kind_today": {k: meta_get(f"{key}_{k}", 0) for k in ("decision", "open", "baseline", "close", "manual")}, "caps_today": {k: round(kind_cap(k), 1) for k in ("decision", "open", "baseline", "close")},
             "daily_allowance": round(daily_allowance(), 1), "poll_cost": POLL_COST}
 
 
