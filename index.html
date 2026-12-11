@@ -228,13 +228,14 @@ async function ver(){
 }
 function render(){$("#v").innerHTML="";[null,today,settled,pre,evr,ver][tab]()}
 
+let perfAll=true;
 function perf(){
-  const cut=Date.now()-30*864e5,r=P.filter(p=>p.settled&&new Date(p.commence)>cut),W=r.filter(p=>p.result==="win"),L=r.filter(p=>p.result==="loss"),U=r.length-W.length-L.length,n=W.length+L.length;
+  const cut=perfAll?0:Date.now()-30*864e5,r=P.filter(p=>p.settled&&new Date(p.commence)>cut),W=r.filter(p=>p.result==="win"),L=r.filter(p=>p.result==="loss"),U=r.length-W.length-L.length,n=W.length+L.length;
   const roi=n?(W.reduce((a,p)=>a+(p.price_at_pick-1),0)-L.length)/n*100:null,c=r.filter(p=>p.clv_pts!=null),ac=c.length?c.reduce((a,p)=>a+p.clv_pts,0)/c.length:null;
   const rc=r.filter(isRec),rw=rc.filter(p=>p.result==="win").length,rn=rc.filter(p=>p.result!=="push").length,G_="var(--gr)",R_="var(--rd)";
   const bx=(l,v,col,tip)=>`<div title="${tip}"><small>${l}</small><b style="color:${col||"var(--tx)"}">${v}</b></div>`;
-  return`<div class="ph"><span>📊 歷史績效（蒸汽信號）</span><span>近30天 · 依鎖定當下盤口結算</span></div><div class="sg mono">
-  ${bx("已結算",r.length+"場",0,"近30天已結算 pick 數（含走水）")}${bx("命中率",n?Math.round(W.length/n*100)+"%":"—",n?G_:0,"贏÷(贏+輸)，走水 "+U+" 場另計")}${bx("ROI",roi==null?"—":(roi>0?"+":"")+roi.toFixed(1)+"%",roi==null?0:roi>=0?G_:R_,"以 Pinnacle 賠率計，每注 1 單位，走水不計")}
+  return`<div class="ph"><span>📊 歷史績效（蒸汽信號）</span><span>${perfAll?"全部（自 11/6 起，與「驗證」分頁一致）":"近30天（滾動，舊的會逐日移出）"} · <a href="#" style="color:#6ea8ff" onclick="perfAll=!perfAll;render();return false">改看${perfAll?"近30天":"全部"}</a></span></div><div class="sg mono">
+  ${bx("已結算",r.length+"場",0,"近30天已結算 pick 數（含走水）")}${bx("命中率",n?Math.round(W.length/n*100)+"%":"—",n?G_:0,"贏÷(贏+輸)，走水 "+U+" 場另計")}${bx("ROI(Pinnacle價)",roi==null?"—":(roi>0?"+":"")+roi.toFixed(1)+"%",roi==null?0:roi>=0?G_:R_,"以 Pinnacle 賠率（約 1.95）計，每注 1 單位，走水不計；運彩賠率約 1.75 時會低很多")}
   ${bx("平均 CLV",ac==null?"—":f(+ac.toFixed(2)),ac==null?0:ac>0?G_:R_,"鎖定盤相對收盤盤的點數優勢；正 CLV 不保證獲利")}${bx("推薦勝率",rn?Math.round(rw/rn*100)+"%":"—",rn?(rw/rn>=.5?G_:R_):0,"僅統計移動 ≥ 推薦門檻的 pick（"+rn+" 場）")}${bx("W-L-P",`${W.length}-${L.length}-${U}`,0,"贏-輸-走水")}</div>
   ${r.length<30?`<div class="note" style="padding:8px 16px;border-bottom:1px solid var(--ln)">⚠ 樣本 ${r.length} 場，未達 30 場，統計不具參考價值</div>`:""}`;
 }
