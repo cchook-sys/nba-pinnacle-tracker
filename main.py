@@ -1,4 +1,4 @@
-"""NBA Pinnacle odds-movement tracker  v2.8 (guaranteed budget floors per poll kind, open hunt off by default; v2.7: out-of-sample follow-vs-fade test in /calibration; v2.6: /diagnostics/line_bias; v2.5: /diagnostics/spread_audit; v2.4: away spread price stored for EV tool; v2.3: /analysis/momentum: all-games analysis; results for every game; v2.2: CLV standard error and t-stat in /calibration; v2.1: no tracebacks in logs; open-line hunt window, /diagnostics/open, per-kind caps)
+"""NBA Pinnacle odds-movement tracker  v2.9 (/analysis/regime: weekly picks vs league-wide home-cover rate; v2.8: guaranteed budget floors per poll kind, open hunt off by default; v2.7: out-of-sample follow-vs-fade test in /calibration; v2.6: /diagnostics/line_bias; v2.5: /diagnostics/spread_audit; v2.4: away spread price stored for EV tool; v2.3: /analysis/momentum: all-games analysis; results for every game; v2.2: CLV standard error and t-stat in /calibration; v2.1: no tracebacks in logs; open-line hunt window, /diagnostics/open, per-kind caps)
 FastAPI + MongoDB Atlas + The Odds API (Pinnacle only).
 Built-in lessons from the MLB tracker:
   - picks lock `line_at_pick` once and settle against it (settle_version=1 = honest data)
@@ -405,7 +405,7 @@ def _start():
 # ---------- routes ----------
 @app.api_route("/", methods=["GET", "HEAD"])
 def root():
-    return {"ok": True, "service": "nba-pinnacle-tracker", "version": "2.8", "settle_version": SETTLE_VERSION}
+    return {"ok": True, "service": "nba-pinnacle-tracker", "version": "2.9", "settle_version": SETTLE_VERSION}
 
 
 @app.get("/games")
@@ -702,6 +702,72 @@ def line_bias(days: int = 30, max_gap_min: int = 180):
                           "a large negative/positive mean for ALL games means the line data (or the score mapping) is suspect",
                           "a bias only in 'picked' games means the problem is in how picks are selected, not in the data"]
     return out
+
+
+def _fisher_p(a, b, c, d):
+    """Two-sided Fisher exact p-value for [[a,b],[c,d]]."""
+    n, r1, c1 = a + b + c + d, a + b, a + c
+    pr = lambda x: math.comb(c1, x) * math.comb(n - c1, r1 - x) / math.comb(n, r1)
+    po = pr(a)
+    return sum(pr(x) for x in range(max(0, r1 - (n - c1)), min(r1, c1) + 1) if pr(x) <= po + 1e-12)
+
+
+@app.get("/analysis/regime")
+def regime(days: int = 90):
+    """Why do results swing between weeks? Per week: our follow-the-move record, the share of spread picks that were road teams,
+    and how often the HOME side covered across ALL games. If our spread record just mirrors the league-wide home-cover rate,
+    the picks are a disguised bet on home/away, not information in the line move."""
+    t = now()
+    since = t - timedelta(days=days)
+    evs = {e["_id"]: e for e in events.find({"commence": {"$gte": since}}, {"open_ts": 1, "commence": 1})}
+    scores = {r["_id"]: (r["home_score"], r["away_score"]) for r in results.find({})}
+    rows = list(picks.find({"settled": True, "settle_version": SETTLE_VERSION}, {"_id": 0}))
+    for p in rows:
+        if p.get("home_score") is not None:
+            scores.setdefault(p["event_id"], (p["home_score"], p["away_score"]))
+    wk = lambda ts: ((ts + timedelta(hours=8)).date() - timedelta(days=(ts + timedelta(hours=8)).date().weekday())).isoformat()
+    W = {}
+    slot = lambda k: W.setdefault(k, {"sp": [0, 0], "tt": [0, 0], "sp_away": 0, "sp_n": 0, "hc": [0, 0], "win_h": []})
+    for r in rows:
+        s_ = slot(wk(r["locked_at"]))
+        if r["market"] == "spread":
+            s_["sp_n"] += 1
+            s_["sp_away"] += r["side"] == "away"
+            if r["result"] in ("win", "loss"):
+                s_["sp"][0 if r["result"] == "win" else 1] += 1
+        elif r["result"] in ("win", "loss"):
+            s_["tt"][0 if r["result"] == "win" else 1] += 1
+        o = (evs.get(r["event_id"]) or {}).get("open_ts")
+        if o:
+            s_["win_h"].append((r["locked_at"] - o).total_seconds() / 3600)
+    for eid, e in evs.items():
+        sc = scores.get(eid)
+        if not sc or e["commence"] >= t:
+            continue
+        dl = deadline_before(e["commence"])
+        pre = [x for x in snaps.find({"event_id": eid, "ts": {"$lte": dl}}, {"_id": 0, "spread": 1}).sort("ts", 1)]
+        if not pre or pre[-1].get("spread") is None:
+            continue
+        x = (sc[0] - sc[1]) + pre[-1]["spread"]
+        if x != 0:
+            slot(wk(e["commence"] - timedelta(hours=14)))["hc"][0 if x > 0 else 1] += 1
+    out = []
+    for k in sorted(W):
+        a = W[k]
+        f = lambda w, l: {"w_l": f"{w}-{l}", "win_rate": round(w / (w + l), 3) if w + l else None}
+        out.append({"week_from_tw": k, "spread_follow": f(*a["sp"]), "spread_picks_away_share": round(a["sp_away"] / a["sp_n"], 2) if a["sp_n"] else None,
+                    "total_follow": f(*a["tt"]), "home_covered_all_games": {"games": sum(a["hc"]), "rate": round(a["hc"][0] / sum(a["hc"]), 3) if sum(a["hc"]) else None},
+                    "avg_hours_first_seen_to_lock": round(sum(a["win_h"]) / len(a["win_h"]), 1) if a["win_h"] else None})
+    st = oos_start()
+    pre = [r for r in rows if r["market"] == "spread" and r["locked_at"] < st and r["result"] in ("win", "loss")]
+    post = [r for r in rows if r["market"] == "spread" and r["locked_at"] >= st and r["result"] in ("win", "loss")]
+    a, b = sum(r["result"] == "win" for r in pre), sum(r["result"] == "loss" for r in pre)
+    c, d = sum(r["result"] == "win" for r in post), sum(r["result"] == "loss" for r in post)
+    return {"weeks": out,
+            "spread_before_vs_after_oos_start": {"before": f"{a}-{b}", "after": f"{c}-{d}",
+                                                 "fisher_p_two_sided": round(_fisher_p(a, b, c, d), 5) if min(a + b, c + d) else None},
+            "how_to_read": ["if spread win rate moves opposite to home_covered_all_games (and most picks are road teams), the record reflects home/away luck, not the line move",
+                            "avg_hours_first_seen_to_lock changing a lot between weeks means the 'move' was measured over different windows (signal definition drifted)"]}
 
 
 @app.get("/diagnostics/locks")
