@@ -215,15 +215,29 @@ async function ver(){
     <table class="mono"><tr><th>方向</th><th>勝-負</th><th>勝率</th><th>95% 區間</th></tr>
     <tr><td>跟隨盤口移動</td><td>${fo.wins}-${fo.losses}</td><td>${pc(fo.win_rate)}</td><td>${pc(olo)} ~ ${pc(ohi)}</td></tr>
     <tr><td>反向（同一條線的另一邊）</td><td>${fa.wins}-${fa.losses}</td><td>${pc(fa.win_rate)}</td><td>${pc(flo)} ~ ${pc(fhi)}</td></tr></table>
-    <p style="margin:10px 0 0"><b>${verdict}</b></p>`;
+    <p style="margin:10px 0 0"><b>${verdict}</b></p><div class="note" style="margin-top:6px">這個檢驗只能證明「反向」成不成立，不能直接證明「跟隨」成立：這批資料是看過前 26 筆之後才拿來檢驗的，跟隨需要另一個事先寫好規則的新檢驗。</div>`;
   }
+  const tt=o&&o.total&&o.total.follow?o.total:null;
+  const ootot=tt?(()=>{const[tl,th]=wl(tt.follow.wins,tt.follow.wins+tt.follow.losses),[fl,fh]=wl(tt.fade.wins,tt.fade.wins+tt.fade.losses);
+    return`<div class="note" style="margin-top:14px">總分（另計，沒有預先登記的判斷規則，僅供參考）</div><table class="mono"><tr><th>方向</th><th>勝-負</th><th>勝率</th><th>95% 區間</th></tr>
+    <tr><td>跟隨盤口移動</td><td>${tt.follow.wins}-${tt.follow.losses}</td><td>${pc(tt.follow.win_rate)}</td><td>${pc(tl)} ~ ${pc(th)}</td></tr>
+    <tr><td>反向</td><td>${tt.fade.wins}-${tt.fade.losses}</td><td>${pc(tt.fade.win_rate)}</td><td>${pc(fl)} ~ ${pc(fh)}</td></tr></table>`})():"";
+  let rg=null;try{rg=await j("/analysis/regime")}catch(e){}
+  let wkBox="";
+  if(rg&&rg.weeks&&rg.weeks.length){
+    const r=rg.spread_before_vs_after_oos_start;
+    wkBox=`<div class="box"><h3 style="margin-top:0">🗓 每週對照：成績跟著盤口，還是跟著「主隊蓋盤」的運氣？</h3>
+    <div style="overflow-x:auto"><table class="mono"><tr><th>週（台灣週一）</th><th>讓分跟隨</th><th>客隊占比</th><th>全部比賽主隊蓋盤率</th><th>總分跟隨</th><th>首次看到→鎖定（小時）</th></tr>
+    ${rg.weeks.map(w=>`<tr><td>${w.week_from_tw.slice(5)}</td><td>${w.spread_follow.w_l}（${pc(w.spread_follow.win_rate)}）</td><td>${w.spread_picks_away_share==null?"–":Math.round(w.spread_picks_away_share*100)+"%"}</td><td>${pc(w.home_covered_all_games.rate)}（${w.home_covered_all_games.games}場）</td><td>${w.total_follow.w_l}（${pc(w.total_follow.win_rate)}）</td><td>${w.avg_hours_first_seen_to_lock==null?"–":w.avg_hours_first_seen_to_lock}</td></tr>`).join("")}</table></div>
+    <div class="note" style="margin-top:8px">讓分 pick 大多是客隊。若某週讓分勝率低、同一週全部比賽的主隊蓋盤率卻高，代表成績是跟著主客場的運氣走，不是盤口移動帶來的資訊。「首次看到→鎖定」的小時數若各週差很多，代表「移動」是用不同長度的窗口量出來的（訊號定義漂移）。</div>
+    ${r&&r.fisher_p_two_sided!=null?`<div class="note">樣本外起點前後的讓分成績：${r.before} 對 ${r.after}，差異檢定 p=${r.fisher_p_two_sided}。p 很小代表前後兩段不是同一個穩定的勝率。</div>`:""}</div>`}
   const lf=c.lock_funnel||{};
   $("#v").innerHTML=`<div class="box"><h3 style="margin-top:0">📈 策略驗證（自動從 /calibration 讀取）</h3>
   <div class="note" style="margin-bottom:8px">已結算 ${c.sample_size} 筆，待結算 ${c.pending} 筆。起算：台灣 ${twt(c.since,{month:"numeric",day:"numeric",hour:"2-digit",minute:"2-digit"})}。損益平衡：Pinnacle 賠率 52.4%，運彩賠率約 57%。</div>
   <div style="overflow-x:auto"><table class="mono"><tr><th>範圍</th><th>筆數</th><th>勝-負</th><th>勝率</th><th>95% 區間</th><th>平均 CLV</th><th>CLV t</th></tr>
   ${row("整體",c.overall)}${row("讓分",c.by_market&&c.by_market.spread)}${row("大小分",c.by_market&&c.by_market.total)}</table></div>
   <div class="note" style="margin-top:8px">95% 區間包含 50% 就表示現在分不出是運氣還是真的；CLV t 值要大於 2 才算顯著。分組（大分、小分、盤口大小）樣本太少，這裡刻意不顯示。</div></div>
-  <div class="box"><h3 style="margin-top:0">🔬 樣本外檢驗：跟隨 vs 反向（讓分）</h3>${oos}</div>
+  <div class="box"><h3 style="margin-top:0">🔬 樣本外檢驗：跟隨 vs 反向（讓分）</h3>${oos}${ootot}</div>${wkBox}
   <div class="box note">鎖定紀錄：已鎖定 ${lf.locked??"–"}、窗口內無訊號 ${lf.no_signal??"–"}、錯過窗口 ${lf.missed_window??"–"}（錯過窗口多為修好之前的舊紀錄，不會再增加）。</div>`;
 }
 function render(){$("#v").innerHTML="";[null,today,settled,pre,evr,ver][tab]()}
