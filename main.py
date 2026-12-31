@@ -1,4 +1,4 @@
-"""NBA Pinnacle odds-movement tracker  v2.9 (/analysis/regime: weekly picks vs league-wide home-cover rate; v2.8: guaranteed budget floors per poll kind, open hunt off by default; v2.7: out-of-sample follow-vs-fade test in /calibration; v2.6: /diagnostics/line_bias; v2.5: /diagnostics/spread_audit; v2.4: away spread price stored for EV tool; v2.3: /analysis/momentum: all-games analysis; results for every game; v2.2: CLV standard error and t-stat in /calibration; v2.1: no tracebacks in logs; open-line hunt window, /diagnostics/open, per-kind caps)
+"""NBA Pinnacle odds-movement tracker  v3.1 (/analysis/baselines: trivial strategies on all games; v3.0: self-healing quota reading, skip-streak alert in /health; v2.9: /analysis/regime: weekly picks vs league-wide home-cover rate; v2.8: guaranteed budget floors per poll kind, open hunt off by default; v2.7: out-of-sample follow-vs-fade test in /calibration; v2.6: /diagnostics/line_bias; v2.5: /diagnostics/spread_audit; v2.4: away spread price stored for EV tool; v2.3: /analysis/momentum: all-games analysis; results for every game; v2.2: CLV standard error and t-stat in /calibration; v2.1: no tracebacks in logs; open-line hunt window, /diagnostics/open, per-kind caps)
 FastAPI + MongoDB Atlas + The Odds API (Pinnacle only).
 Built-in lessons from the MLB tracker:
   - picks lock `line_at_pick` once and settle against it (settle_version=1 = honest data)
@@ -87,6 +87,7 @@ def note_credits(resp):
     rem = resp.headers.get("x-requests-remaining")
     if rem is not None:
         meta_set("remaining", float(rem))
+        meta_set("remaining_ts", time.time())
 
 
 def days_to_reset():
@@ -96,6 +97,18 @@ def days_to_reset():
     if nxt <= t:
         nxt = (nxt.replace(day=1) + timedelta(days=32)).replace(day=d)
     return max((nxt - t).total_seconds() / 86400, 1)
+
+
+def refresh_quota():
+    """Read the current quota from response headers of an endpoint that (per The Odds API docs) costs no credits.
+    Keeps 'remaining' correct after a key or plan change instead of trusting a stale number."""
+    try:
+        r = requests.get("https://api.the-odds-api.com/v4/sports/", params={"apiKey": API_KEY}, timeout=15)
+        note_credits(r)
+        return r.status_code
+    except Exception as e:
+        log_poll("error", kind="quota", error=clean(e))
+        return None
 
 
 def daily_allowance():
@@ -131,7 +144,8 @@ def kind_cap(kind):
 def can_spend(kind):
     key = f"{day_key()}_{kind}"
     reserve = 10 if kind == "decision" else SETTLE_RESERVE        # the decision window may dig deeper into the reserve
-    ok = meta_get(key, 0) + POLL_COST <= kind_cap(kind) and meta_get("remaining", MONTHLY_BUDGET) - POLL_COST > reserve
+    stale = time.time() - meta_get("remaining_ts", 0) > 12 * 3600      # no recent quota reading (new key/plan?): let a poll through so the header refreshes it
+    ok = meta_get(key, 0) + POLL_COST <= kind_cap(kind) and (stale or meta_get("remaining", MONTHLY_BUDGET) - POLL_COST > reserve)
     return ok, key
 
 
@@ -351,9 +365,15 @@ def tick():
     since = (time.time() - meta_get("last_poll_ts", 0)) / 60
     if since < interval - 1:   # 1 min tolerance: external cron ticks are never exactly on time
         return {"action": "wait", "kind": kind, "next_in_min": round(interval - since, 1)}
+    if time.time() - meta_get("remaining_ts", 0) > 6 * 3600:
+        refresh_quota()
     ok, key = can_spend(kind)
+    if not ok and time.time() - meta_get("remaining_ts", 0) > 1800:
+        refresh_quota()
+        ok, key = can_spend(kind)
     meta_set("last_poll_ts", time.time())
     if not ok:
+        meta_set("skip_streak", meta_get("skip_streak", 0) + 1)
         log_poll("skipped_budget", kind=kind, remaining=meta_get("remaining"), allowance=round(daily_allowance(), 1))
         return {"action": "skipped_budget", "kind": kind}
     try:
@@ -367,6 +387,7 @@ def tick():
         return {"action": "error", "kind": kind, "error": clean(e)}
     meta_set(key, meta_get(key, 0) + POLL_COST)
     meta_set("consec_err", 0)
+    meta_set("skip_streak", 0)
     meta_set("last_ok_ts", time.time())
     log_poll("polled", kind=kind, snapshots=n, remaining=meta_get("remaining"))
     return {"action": "polled", "kind": kind, "snapshots": n}
@@ -405,7 +426,7 @@ def _start():
 # ---------- routes ----------
 @app.api_route("/", methods=["GET", "HEAD"])
 def root():
-    return {"ok": True, "service": "nba-pinnacle-tracker", "version": "2.9", "settle_version": SETTLE_VERSION}
+    return {"ok": True, "service": "nba-pinnacle-tracker", "version": "3.1", "settle_version": SETTLE_VERSION}
 
 
 @app.get("/games")
@@ -712,6 +733,61 @@ def _fisher_p(a, b, c, d):
     return sum(pr(x) for x in range(max(0, r1 - (n - c1)), min(r1, c1) + 1) if pr(x) <= po + 1e-12)
 
 
+@app.get("/analysis/baselines")
+def baselines(days: int = 90):
+    """What would trivial rules have scored on the SAME games, graded at the decision-time line?
+    If 'always over' or 'always road team' already gets our hit rate, the hit rate comes from the market, not from following moves."""
+    t = now()
+    since = t - timedelta(days=days)
+    scores = {r["_id"]: (r["home_score"], r["away_score"]) for r in results.find({})}
+    for p in picks.find({"settled": True}, {"event_id": 1, "home_score": 1, "away_score": 1, "_id": 0}):
+        if p.get("home_score") is not None:
+            scores.setdefault(p["event_id"], (p["home_score"], p["away_score"]))
+    S = {k: [] for k in ("home", "away", "follow_0.5", "follow_1.0", "fade_1.0")}
+    T = {k: [] for k in ("over", "under", "follow_0.5", "follow_1.5", "fade_1.5")}
+    games = 0
+    for e in events.find({"commence": {"$gte": since, "$lt": t}}):
+        sc = scores.get(e["_id"])
+        if not sc:
+            continue
+        dl = deadline_before(e["commence"])
+        ss = list(snaps.find({"event_id": e["_id"]}, {"_id": 0}).sort("ts", 1))
+        pre = [x for x in ss if x["ts"] <= dl]
+        if not pre:
+            continue
+        games += 1
+        op, dec = ss[0], pre[-1]
+        hm, tp = sc[0] - sc[1], sc[0] + sc[1]
+        if dec.get("spread") is not None and op.get("spread") is not None:
+            v, mv = hm + dec["spread"], dec["spread"] - op["spread"]        # v > 0: home covered
+            S["home"].append(v)
+            S["away"].append(-v)
+            for th, key in ((0.5, "follow_0.5"), (1.0, "follow_1.0")):
+                if abs(mv) >= th:
+                    S[key].append(v if mv < 0 else -v)                      # home line more negative = money on home
+            if abs(mv) >= 1.0:
+                S["fade_1.0"].append(-v if mv < 0 else v)
+        if dec.get("total") is not None and op.get("total") is not None:
+            v, mv = tp - dec["total"], dec["total"] - op["total"]           # v > 0: over
+            T["over"].append(v)
+            T["under"].append(-v)
+            for th, key in ((0.5, "follow_0.5"), (1.5, "follow_1.5")):
+                if abs(mv) >= th:
+                    T[key].append(v if mv > 0 else -v)
+            if abs(mv) >= 1.5:
+                T["fade_1.5"].append(-v if mv > 0 else v)
+
+    def tally(vals):
+        w, l = sum(x > 0 for x in vals), sum(x < 0 for x in vals)
+        lo, hi = _wilson_ci(w, w + l)
+        return {"n": w + l, "wins": w, "losses": l, "win_rate": round(w / (w + l), 3) if w + l else None, "wilson_95": [lo, hi]}
+    return {"games_with_scores": games, "days": days,
+            "spread": {k: tally(v) for k, v in S.items()}, "total": {k: tally(v) for k, v in T.items()},
+            "how_to_read": ["each row is graded at the decision-time line on every game with a final score (pushes dropped)",
+                            "compare our follow rows with the trivial rows: if 'over' (or 'away') is as high, the hit rate is market-wide, not skill",
+                            "approximation of our picks (picks lock at the first qualifying poll in the window); follow_1.0 / follow_1.5 are the live thresholds"]}
+
+
 @app.get("/analysis/regime")
 def regime(days: int = 90):
     """Why do results swing between weeks? Per week: our follow-the-move record, the share of spread picks that were road teams,
@@ -839,12 +915,15 @@ def diag_open(limit: int = 40):
 
 @app.api_route("/health", methods=["GET", "HEAD"])
 def health():
-    """Point an uptime monitor here: returns 503 after 2 consecutive failed polls (e.g. invalid API key), so you get an email."""
-    n = meta_get("consec_err", 0)
+    """Point an uptime monitor here: 503 after 2 consecutive failed polls (e.g. invalid key) OR 4 consecutive budget skips
+    with no successful poll in between (silent starvation, e.g. a stale quota reading)."""
+    n, sk = meta_get("consec_err", 0), meta_get("skip_streak", 0)
     ts = meta_get("last_ok_ts", 0)
-    body = {"ok": n < 2, "consecutive_errors": n, "last_ok_utc": datetime.fromtimestamp(ts, timezone.utc).isoformat() if ts else None,
-            "last_error": meta_get("last_err")}
-    if n >= 2:
+    body = {"ok": n < 2 and sk < 4, "consecutive_errors": n, "consecutive_budget_skips": sk,
+            "last_ok_utc": datetime.fromtimestamp(ts, timezone.utc).isoformat() if ts else None,
+            "last_error": meta_get("last_err"), "quota_remaining": meta_get("remaining"),
+            "quota_reading_age_h": round((time.time() - meta_get("remaining_ts", 0)) / 3600, 1) if meta_get("remaining_ts") else None}
+    if not body["ok"]:
         raise HTTPException(503, detail=body)
     return body
 
@@ -873,6 +952,7 @@ def manual_poll(key: str = "", x_cron_secret: str = Header(default="")):
     meta_set(k, meta_get(k, 0) + POLL_COST)
     meta_set("last_poll_ts", time.time())
     meta_set("consec_err", 0)
+    meta_set("skip_streak", 0)
     meta_set("last_ok_ts", time.time())
     log_poll("manual", snapshots=n, remaining=meta_get("remaining"))
     return {"action": "polled", "snapshots": n, "settled": settle(), "remaining": meta_get("remaining")}
