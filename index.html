@@ -222,6 +222,16 @@ async function ver(){
     return`<div class="note" style="margin-top:14px">總分（另計，沒有預先登記的判斷規則，僅供參考）</div><table class="mono"><tr><th>方向</th><th>勝-負</th><th>勝率</th><th>95% 區間</th></tr>
     <tr><td>跟隨盤口移動</td><td>${tt.follow.wins}-${tt.follow.losses}</td><td>${pc(tt.follow.win_rate)}</td><td>${pc(tl)} ~ ${pc(th)}</td></tr>
     <tr><td>反向</td><td>${tt.fade.wins}-${tt.fade.losses}</td><td>${pc(tt.fade.win_rate)}</td><td>${pc(fl)} ~ ${pc(fh)}</td></tr></table>`})():"";
+  let bs=null;try{bs=await j("/analysis/baselines")}catch(e){}
+  let bsBox="";
+  if(bs&&bs.spread){
+    const N={home:"永遠押主隊",away:"永遠押客隊","follow_0.5":"跟隨移動（≥0.5）","follow_1.0":"跟隨移動（≥1.0，目前門檻）","fade_1.0":"反向（≥1.0）",over:"永遠押大分",under:"永遠押小分","follow_1.5":"跟隨移動（≥1.5，目前門檻）","fade_1.5":"反向（≥1.5）"};
+    const R=(o)=>Object.keys(o).map(k=>{const b=o[k];return`<tr><td>${N[k]||k}</td><td>${b.n}</td><td>${b.wins}-${b.losses}</td><td>${pc(b.win_rate)}</td><td>${pc(b.wilson_95[0])} ~ ${pc(b.wilson_95[1])}</td></tr>`}).join("");
+    bsBox=`<div class="box"><h3 style="margin-top:0">🧪 基準線對照：不用任何訊號，會得到多少？</h3>
+    <div class="note" style="margin-bottom:8px">同樣這 ${bs.games_with_scores} 場有比分的比賽，用決策時的盤口結算（近似我們的 pick，略有出入）。</div>
+    <div style="overflow-x:auto"><table class="mono"><tr><th>讓分規則</th><th>場數</th><th>勝-負</th><th>勝率</th><th>95% 區間</th></tr>${R(bs.spread)}</table>
+    <table class="mono" style="margin-top:12px"><tr><th>大小分規則</th><th>場數</th><th>勝-負</th><th>勝率</th><th>95% 區間</th></tr>${R(bs.total)}</table></div>
+    <div class="note" style="margin-top:8px">如果「永遠押大分」或「永遠押客隊」就跟「跟隨移動」差不多，代表命中率來自整個市場的偏差，不是跟隨移動的資訊，這時調整門檻也不會讓命中率再提升。</div></div>`}
   let rg=null;try{rg=await j("/analysis/regime")}catch(e){}
   let wkBox="";
   if(rg&&rg.weeks&&rg.weeks.length){
@@ -237,7 +247,7 @@ async function ver(){
   <div style="overflow-x:auto"><table class="mono"><tr><th>範圍</th><th>筆數</th><th>勝-負</th><th>勝率</th><th>95% 區間</th><th>平均 CLV</th><th>CLV t</th></tr>
   ${row("整體",c.overall)}${row("讓分",c.by_market&&c.by_market.spread)}${row("大小分",c.by_market&&c.by_market.total)}</table></div>
   <div class="note" style="margin-top:8px">95% 區間包含 50% 就表示現在分不出是運氣還是真的；CLV t 值要大於 2 才算顯著。分組（大分、小分、盤口大小）樣本太少，這裡刻意不顯示。</div></div>
-  <div class="box"><h3 style="margin-top:0">🔬 樣本外檢驗：跟隨 vs 反向（讓分）</h3>${oos}${ootot}</div>${wkBox}
+  <div class="box"><h3 style="margin-top:0">🔬 樣本外檢驗：跟隨 vs 反向（讓分）</h3>${oos}${ootot}</div>${bsBox}${wkBox}
   <div class="box note">鎖定紀錄：已鎖定 ${lf.locked??"–"}、窗口內無訊號 ${lf.no_signal??"–"}、錯過窗口 ${lf.missed_window??"–"}（錯過窗口多為修好之前的舊紀錄，不會再增加）。</div>`;
 }
 function render(){$("#v").innerHTML="";[null,today,settled,pre,evr,ver][tab]()}
